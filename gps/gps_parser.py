@@ -8,12 +8,15 @@ Supports:
 Converts GPS records into a common GPSPoint structure.
 """
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import gpxpy
 import pynmea2
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -45,9 +48,16 @@ def parse_gpx(file_path):
     """
 
     points = []
+    skipped = 0
 
-    with open(file_path, "r", encoding="utf-8") as file:
-        gpx = gpxpy.parse(file)
+    if not Path(file_path).is_file():
+        raise FileNotFoundError(f"GPS file not found: {file_path}")
+
+    try:
+        with open(file_path, "r", encoding="utf-8") as file:
+            gpx = gpxpy.parse(file)
+    except gpxpy.gpx.GPXException as error:
+        raise ValueError(f"Invalid GPX file: {error}") from error
 
     # Read track segments
     for track in gpx.tracks:
@@ -56,7 +66,13 @@ def parse_gpx(file_path):
 
             for point in segment.points:
 
-                if point.time is None:
+                # Points without time or coordinates cannot be synchronised
+                if (
+                    point.time is None
+                    or point.latitude is None
+                    or point.longitude is None
+                ):
+                    skipped += 1
                     continue
 
                 timestamp = point.time
@@ -70,10 +86,15 @@ def parse_gpx(file_path):
                 latitude = point.latitude
                 longitude = point.longitude
 
-                validate_coordinates(
-                    latitude,
-                    longitude
-                )
+                # One bad point must not abort the whole file
+                try:
+                    validate_coordinates(
+                        latitude,
+                        longitude
+                    )
+                except ValueError:
+                    skipped += 1
+                    continue
 
                 points.append(
                     GPSPoint(
@@ -85,6 +106,13 @@ def parse_gpx(file_path):
                         altitude=point.elevation
                     )
                 )
+
+    if skipped:
+        logger.warning(
+            "Skipped %d unusable point(s) in %s",
+            skipped,
+            file_path
+        )
 
     return sorted(
         points,
@@ -105,7 +133,10 @@ def parse_nmea(file_path):
 
     points = []
 
-    with open(file_path, "r", encoding="utf-8-sig") as file:
+    if not Path(file_path).is_file():
+        raise FileNotFoundError(f"GPS file not found: {file_path}")
+
+    with open(file_path, "r", encoding="utf-8-sig", errors="replace") as file:
 
         for line in file:
 
@@ -127,6 +158,10 @@ def parse_nmea(file_path):
 
                 # Check GPS fix validity
                 if message.status != "A":
+                    continue
+
+                # Empty position fields are read as 0.0 by pynmea2
+                if not message.lat or not message.lon:
                     continue
 
                 # RMC contains date and time
