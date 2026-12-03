@@ -1,0 +1,11 @@
+==============================================================
+ROAD SCORE PER SEGMENT  (video 1, time segments)
+==============================================================
+Segment   Potholes   Count    Size   Score  Condition
+0               17   46.27   100.0   73.13  Poor
+1               23   54.03   48.39   51.21  Moderate
+2               24   58.93   44.96   51.94  Moderate
+3                9   24.73   53.35   39.04  Good
+4               14   34.51   100.0   67.25  Poor
+
+(Print only. Use --save to write to the database.)
