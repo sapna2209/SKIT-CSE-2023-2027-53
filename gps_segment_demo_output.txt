@@ -1,0 +1,9 @@
+Synthetic GPS track: 16 points over 15 s at 8.0 m/s
+
+4 GPS segments built, 3206 detections linked.
+
+Segment   Length (m)  Potholes   Score  Condition
+0               32.0        24   81.58  Very Poor
+1               32.0        35   63.33  Poor
+2               32.0        14   45.67  Moderate
+3               24.0        14   67.25  Poor
