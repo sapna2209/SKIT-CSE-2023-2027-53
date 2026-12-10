@@ -43,27 +43,91 @@ class DatabaseManager:
 
     # ---------- detections ----------
     def insert_detection(self, video_id, frame_number, video_time_sec, bbox,
-                         confidence, bbox_area_ratio=None, frame_image_path=None):
-        """Save one detection. bbox = (x_min, y_min, x_max, y_max) in pixels."""
-        return self.insert_detections([self._make_row(
+                         confidence, bbox_area_ratio=None, frame_image_path=None,
+                         latitude=None, longitude=None):
+        """Save one detection, including optional matched GPS coordinates."""
+        row = self._make_row(
             video_id, frame_number, video_time_sec, bbox,
-            confidence, bbox_area_ratio, frame_image_path)])
+            confidence, bbox_area_ratio, frame_image_path,
+            latitude=latitude, longitude=longitude
+        )
+        return self.insert_detections([row])
 
     def insert_detections(self, rows):
-        """Save many detections in one transaction (fast). Returns count saved."""
+        """Save many detections in one transaction (fast).
+
+        Accepts legacy 10-field rows or GPS-aware 12-field rows.
+        """
         if not rows:
             return 0
+
+        normalized_rows = []
+        for row in rows:
+            row = tuple(row)
+            if len(row) == 10:
+                row = row + (None, None)
+            elif len(row) != 12:
+                raise ValueError(
+                    f"Each detection row must contain 10 or 12 values; got {len(row)}"
+                )
+            latitude, longitude = row[-2], row[-1]
+            if (latitude is None) != (longitude is None):
+                raise ValueError("latitude and longitude must both be set or both be None")
+            if latitude is not None:
+                latitude, longitude = float(latitude), float(longitude)
+                if not -90 <= latitude <= 90:
+                    raise ValueError(f"Invalid latitude: {latitude}")
+                if not -180 <= longitude <= 180:
+                    raise ValueError(f"Invalid longitude: {longitude}")
+            normalized_rows.append(row[:-2] + (latitude, longitude))
+
         with self._connect() as conn:
             conn.executemany(
                 """INSERT INTO detections
                    (video_id, frame_number, video_time_sec,
                     x_min, y_min, x_max, y_max,
-                    bbox_area_ratio, confidence, frame_image_path)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+                    bbox_area_ratio, confidence, frame_image_path,
+                    latitude, longitude)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                normalized_rows
+            )
+        return len(normalized_rows)
+
+    def insert_gps_points(self, video_id, gps_points, recording_start_time):
+        """Persist cleaned GPS fixes as video-relative seconds in gps_points."""
+        if not gps_points:
+            return 0
+        if recording_start_time is None or recording_start_time.tzinfo is None:
+            raise ValueError("recording_start_time must be timezone-aware")
+
+        from datetime import timezone
+
+        start_utc = recording_start_time.astimezone(timezone.utc)
+        rows = []
+        for point in gps_points:
+            timestamp = point.timestamp
+            if timestamp.tzinfo is None:
+                raise ValueError("GPS point timestamps must be timezone-aware")
+            seconds = (timestamp.astimezone(timezone.utc) - start_utc).total_seconds()
+            rows.append((
+                int(video_id),
+                float(seconds),
+                float(point.latitude),
+                float(point.longitude)
+            ))
+
+        with self._connect() as conn:
+            conn.executemany(
+                """INSERT INTO gps_points
+                   (video_id, video_time_sec, latitude, longitude)
+                   VALUES (?, ?, ?, ?)""",
+                rows
+            )
         return len(rows)
 
     def insert_from_yolo_result(self, video_id, frame_number, fps, result,
-                                frame_image_path=None, min_conf=0.0):
+                                frame_image_path=None, min_conf=0.0,
+                                latitude=None, longitude=None):
         """Save every box of one YOLOv8 result (one frame). Returns count saved.
 
         result = model(frame)[0]   # Ultralytics Results object
@@ -81,21 +145,33 @@ class DatabaseManager:
             area_ratio = (max(0, x2 - x1) * max(0, y2 - y1)) / (width * height)
             rows.append(self._make_row(video_id, frame_number, video_time,
                                        (x1, y1, x2, y2), conf,
-                                       area_ratio, frame_image_path))
+                                       area_ratio, frame_image_path,
+                                       latitude=latitude, longitude=longitude))
         return self.insert_detections(rows)
 
     @staticmethod
     def _make_row(video_id, frame_number, video_time_sec, bbox,
-                  confidence, bbox_area_ratio, frame_image_path):
+                  confidence, bbox_area_ratio, frame_image_path,
+                  latitude=None, longitude=None):
         x1, y1, x2, y2 = bbox
         if not 0.0 <= float(confidence) <= 1.0:
             raise ValueError(f"confidence must be between 0 and 1, got {confidence}")
         if x2 <= x1 or y2 <= y1:
             raise ValueError(f"invalid bounding box: {bbox}")
+        if (latitude is None) != (longitude is None):
+            raise ValueError("latitude and longitude must both be set or both be None")
+        if latitude is not None:
+            latitude, longitude = float(latitude), float(longitude)
+            if not -90 <= latitude <= 90:
+                raise ValueError(f"Invalid latitude: {latitude}")
+            if not -180 <= longitude <= 180:
+                raise ValueError(f"Invalid longitude: {longitude}")
         return (video_id, int(frame_number), float(video_time_sec),
                 float(x1), float(y1), float(x2), float(y2),
                 None if bbox_area_ratio is None else float(bbox_area_ratio),
-                float(confidence), frame_image_path)
+                float(confidence), frame_image_path,
+                None if latitude is None else float(latitude),
+                None if longitude is None else float(longitude))
 
     # ---------- reading back ----------
     def fetch_detections(self, video_id):
