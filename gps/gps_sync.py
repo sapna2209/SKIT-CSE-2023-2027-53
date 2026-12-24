@@ -1,4 +1,3 @@
-
 """
 GPS Video Synchronization Module
 --------------------------------

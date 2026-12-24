@@ -89,6 +89,40 @@ def read_frames(video_path, interval, out_q, batch_size, stats):
 # --------------------------------------------------
 # 3. Video processing + GPS matching
 # --------------------------------------------------
+def save_gps_points(
+    db,
+    video_id,
+    gps_points,
+    recording_start_time,
+    duration,
+):
+    """Save GPS points using video-relative timestamps."""
+
+    if not gps_points:
+        return 0
+
+    rows = []
+
+    for point in gps_points:
+        video_time = (
+            point.timestamp - recording_start_time
+        ).total_seconds()
+
+        if 0 <= video_time <= duration:
+            rows.append({
+                "video_time_sec": round(video_time, 3),
+                "latitude": point.latitude,
+                "longitude": point.longitude,
+            })
+
+    if not rows:
+        return 0
+
+    return db.insert_gps_points(
+        video_id,
+        rows,
+        replace_existing=True,
+    )
 def process_video(
     video_path,
     model,
@@ -152,7 +186,6 @@ def process_video(
     if gps_points:
         gps_points = sorted(gps_points, key=lambda point: point.timestamp)
         gps_timestamps = [point.timestamp for point in gps_points]
-        db.insert_gps_points(video_id, gps_points, recording_start_time)
 
     os.makedirs(out_dir, exist_ok=True)
     frames_dir = os.path.join(out_dir, "frames")
@@ -305,6 +338,14 @@ def process_video(
     elapsed = time.perf_counter() - start
     if duration <= 0:
         duration = stats["frames_read"] / fps
+    
+    gps_points_saved = save_gps_points(
+        db,
+        video_id,
+        gps_points,
+        recording_start_time,
+        duration,
+    )
 
     csv_path = os.path.join(out_dir, "detections.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as file:
@@ -334,7 +375,7 @@ def process_video(
         "frames_in_video": stats["frames_read"],
         "frames_processed": processed,
         "detections_saved": len(all_rows),
-        "gps_points_saved": len(gps_points),
+        "gps_points_saved": gps_points_saved,
         "gps_matched_detections": matched_detections,
         "gps_unmatched_detections": len(all_rows) - matched_detections,
         "gps_frame_status_counts": dict(gps_status_counts),
