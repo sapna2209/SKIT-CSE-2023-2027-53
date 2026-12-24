@@ -1,4 +1,3 @@
-
 """
 GPS Parser Module
 -----------------
@@ -414,8 +413,14 @@ def parse_gpx(file_path):
 
     points = []
 
-    with open(file_path, "r", encoding="utf-8") as file:
-        gpx = gpxpy.parse(file)
+    try:
+        with open(file_path, "r", encoding="utf-8") as file:
+            gpx = gpxpy.parse(file)
+
+    except gpxpy.gpx.GPXXMLSyntaxException as exc:
+        raise ValueError(
+            f"Unable to parse GPX file: {exc}"
+        ) from exc
 
     for track in gpx.tracks:
         for segment in track.segments:
@@ -427,9 +432,7 @@ def parse_gpx(file_path):
                 timestamp = point.time
 
                 if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(
-                        tzinfo=UTC
-                    )
+                    timestamp = timestamp.replace(tzinfo=UTC)
 
                 latitude, longitude = validate_coordinates(
                     point.latitude,
@@ -449,7 +452,6 @@ def parse_gpx(file_path):
         points,
         key=lambda p: p.timestamp
     )
-
 
 # ------------------------------------------------------------------
 # Existing NMEA parser
@@ -481,7 +483,9 @@ def parse_nmea(file_path):
 
                 if message.status != "A":
                     continue
-
+                # Skip RMC records with missing coordinates.
+                if not message.lat or not message.lon:
+                    continue
                 timestamp = datetime.combine(
                     message.datestamp,
                     message.timestamp,

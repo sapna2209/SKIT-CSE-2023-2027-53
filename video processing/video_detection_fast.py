@@ -1,15 +1,12 @@
-
 """
-Fast pothole detection with GPS synchronization.
+video_detection_fast.py
 
-- Samples video frames at a fixed interval.
-- Runs YOLO inference in batches.
-- Stores detections in SQLite, CSV and JSONL.
-- Parses GPS coordinates from an Excel file.
-- Matches sampled frames with GPS coordinates using interpolation.
-- Saves GPS points and GPS match statistics.
+Batched YOLOv8 pothole detection with optional timestamp-based GPS matching.
+When --gps and --recording-start are supplied, each detected frame is matched
+to a GPS fix (or safely interpolated between nearby fixes). Coordinates are
+stored in SQLite detections.latitude / detections.longitude. Unmatched fixes
+are stored as SQL NULL rather than guessed.
 """
-
 import argparse
 import csv
 import json
@@ -18,25 +15,25 @@ import queue
 import sys
 import threading
 import time
-from datetime import timedelta, timezone
-from bisect import bisect_left
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 import cv2
 
 # --------------------------------------------------
-# 1. Paths and default settings
+# 1. Paths and defaults
 # --------------------------------------------------
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BASE_DIR)
 DATABASE_DIR = os.path.join(PROJECT_ROOT, "database")
 
+# Ensure imports work when this file is run directly from any working directory.
 sys.path.insert(0, PROJECT_ROOT)
 sys.path.insert(0, DATABASE_DIR)
 
 from db_manager import DatabaseManager  # noqa: E402
-from gps.gps_sync import interpolate_gps  # noqa: E402
-from gps.gps_parser import parse_excel_gps  # noqa: E402
+from gps.gps_cleaning import clean_gps_points  # noqa: E402
+from gps.gps_sync import interpolate_gps_with_status  # noqa: E402
 
 MODEL_PATH = os.path.join(PROJECT_ROOT, "best.pt")
 VIDEO_PATH = os.path.join(PROJECT_ROOT, "sample_video.mp4")
@@ -49,132 +46,49 @@ IMAGE_SIZE = 640
 JPG_QUALITY = 85
 
 FIELDS = [
-    "video_id",
-    "video_name",
-    "frame_number",
-    "video_time_sec",
-    "x_min",
-    "y_min",
-    "x_max",
-    "y_max",
-    "bbox_area_ratio",
-    "confidence",
-    "frame_image_path",
-    "latitude",
-    "longitude",
+    "video_id", "video_name", "frame_number", "video_time_sec",
+    "x_min", "y_min", "x_max", "y_max", "bbox_area_ratio",
+    "confidence", "frame_image_path", "latitude", "longitude",
+    "gps_status",
 ]
 
 
 # --------------------------------------------------
-# 2. GPS helpers
+# 2. Background frame reader
 # --------------------------------------------------
+def read_frames(video_path, interval, out_q, batch_size, stats):
+    """Decode every Nth frame in a background thread and send batches."""
+    cap = cv2.VideoCapture(video_path)
+    batch, idx = [], 0
+    try:
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open video: {video_path}")
 
-def prepare_gps_points(gps_points):
-    """Validate, normalize and sort GPSPoint objects."""
-
-    if not gps_points:
-        return []
-
-    prepared = []
-
-    for point in gps_points:
-        timestamp = point.timestamp
-
-        if timestamp.tzinfo is None:
-            raise ValueError(
-                "Every GPS timestamp must be timezone-aware."
-            )
-
-        timestamp = timestamp.astimezone(timezone.utc)
-
-        prepared.append(
-            (
-                timestamp,
-                point.latitude,
-                point.longitude,
-            )
-        )
-
-    prepared.sort(key=lambda item: item[0])
-
-    # Create normalized GPSPoint-like objects without modifying
-    # the original GPSPoint instances.
-    normalized = []
-
-    for point, item in zip(
-        sorted(gps_points, key=lambda p: p.timestamp),
-        prepared,
-    ):
-        normalized.append(
-            type(point)(
-                timestamp=item[0],
-                latitude=item[1],
-                longitude=item[2],
-                altitude=getattr(point, "altitude", None),
-                speed_mps=getattr(point, "speed_mps", None),
-                accuracy_m=getattr(point, "accuracy_m", None),
-            )
-        )
-
-    return normalized
+        while True:
+            if idx % interval == 0:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                batch.append((idx, frame))
+                if len(batch) == batch_size:
+                    out_q.put(batch)
+                    batch = []
+            elif not cap.grab():
+                break
+            idx += 1
+    except Exception as exc:
+        stats["reader_error"] = str(exc)
+    finally:
+        stats["frames_read"] = idx
+        if batch:
+            out_q.put(batch)
+        out_q.put(None)
+        cap.release()
 
 
-def match_frame_gps(
-    gps_points,
-    frame_time,
-    max_gap_seconds=5.0,
-    edge_tolerance_seconds=0.0,
-):
-    """
-    Match a frame timestamp to GPS coordinates.
-
-    Uses interpolation between surrounding GPS points.
-    Outside the GPS range, a nearest edge point is accepted
-    only when it is within edge_tolerance_seconds.
-    """
-
-    if not gps_points:
-        return None
-
-    location = interpolate_gps(
-        gps_points,
-        frame_time,
-        max_gap_seconds=max_gap_seconds,
-    )
-
-    if location is not None:
-        return location
-
-    if edge_tolerance_seconds <= 0:
-        return None
-
-    timestamps = [point.timestamp for point in gps_points]
-    index = bisect_left(timestamps, frame_time)
-
-    if index == 0:
-        nearest = gps_points[0]
-        difference = abs(
-            (frame_time - nearest.timestamp).total_seconds()
-        )
-
-    elif index == len(gps_points):
-        nearest = gps_points[-1]
-        difference = abs(
-            (frame_time - nearest.timestamp).total_seconds()
-        )
-
-    else:
-        return None
-
-    if difference > edge_tolerance_seconds:
-        return None
-
-    return {
-        "latitude": round(nearest.latitude, 7),
-        "longitude": round(nearest.longitude, 7),
-    }
-
-
+# --------------------------------------------------
+# 3. Video processing + GPS matching
+# --------------------------------------------------
 def save_gps_points(
     db,
     video_id,
@@ -182,7 +96,7 @@ def save_gps_points(
     recording_start_time,
     duration,
 ):
-    """Save GPS points as video-relative timestamps."""
+    """Save GPS points using video-relative timestamps."""
 
     if not gps_points:
         return 0
@@ -209,52 +123,6 @@ def save_gps_points(
         rows,
         replace_existing=True,
     )
-
-
-# --------------------------------------------------
-# 3. Background frame reader
-# --------------------------------------------------
-
-def read_frames(video_path, interval, out_q, batch_size, stats):
-    """Decode video frames in a background thread."""
-
-    cap = cv2.VideoCapture(video_path)
-    batch = []
-    idx = 0
-
-    try:
-        while True:
-            if idx % interval == 0:
-                ok, frame = cap.read()
-
-                if not ok:
-                    break
-
-                batch.append((idx, frame))
-
-                if len(batch) == batch_size:
-                    out_q.put(batch)
-                    batch = []
-
-            elif not cap.grab():
-                break
-
-            idx += 1
-
-    finally:
-        stats["frames_read"] = idx
-
-        if batch:
-            out_q.put(batch)
-
-        out_q.put(None)
-        cap.release()
-
-
-# --------------------------------------------------
-# 4. Main processing
-# --------------------------------------------------
-
 def process_video(
     video_path,
     model,
@@ -269,71 +137,36 @@ def process_video(
     gps_points=None,
     recording_start_time=None,
     max_gps_gap_seconds=5.0,
-    gps_edge_tolerance_seconds=0.0,
-    time_offset_seconds=0.0,
+    gps_edge_tolerance_seconds=1.0,
 ):
-    """
-    Process a video and optionally synchronize detections with GPS.
-
-    GPS timestamps and recording_start_time must be timezone-aware.
-    """
-
+    """Run batched detection and save GPS-matched detections to SQLite."""
     if interval <= 0:
-        raise ValueError("interval must be greater than zero.")
-
+        raise ValueError("interval must be greater than zero")
     if batch_size <= 0:
-        raise ValueError("batch_size must be greater than zero.")
-
-    if max_gps_gap_seconds <= 0:
-        raise ValueError(
-            "max_gps_gap_seconds must be greater than zero."
-        )
-
-    if gps_edge_tolerance_seconds < 0:
-        raise ValueError(
-            "gps_edge_tolerance_seconds cannot be negative."
-        )
+        raise ValueError("batch_size must be greater than zero")
 
     predict_kwargs = predict_kwargs or {}
-    gps_points = prepare_gps_points(gps_points)
+    gps_points = gps_points or []
 
-    gps_enabled = bool(gps_points)
-
-    if gps_enabled and recording_start_time is None:
-        raise ValueError(
-            "recording_start_time is required when GPS points are supplied."
-        )
-
-    if recording_start_time is not None:
-        if recording_start_time.tzinfo is None:
-            raise ValueError(
-                "recording_start_time must be timezone-aware."
-            )
-
-        recording_start_time = recording_start_time.astimezone(
-            timezone.utc
-        )
-
-    os.makedirs(out_dir, exist_ok=True)
+    if gps_points and recording_start_time is None:
+        raise ValueError("recording_start_time is required when GPS points are supplied")
+    if recording_start_time is not None and recording_start_time.tzinfo is None:
+        raise ValueError("recording_start_time must include a timezone")
 
     cap = cv2.VideoCapture(video_path)
-
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
-
     fps = cap.get(cv2.CAP_PROP_FPS)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
     cap.release()
 
     if fps <= 0:
         fps = 25.0
-        print("Warning: could not read FPS, using 25.")
+        print("Warning: could not read FPS; using 25.")
 
     duration = total_frames / fps if total_frames > 0 else 0.0
-
     video_name = os.path.basename(video_path)
 
     video_id = db.insert_video(
@@ -341,14 +174,24 @@ def process_video(
         fps=fps,
         total_frames=total_frames,
         duration_sec=duration,
-        recording_start=recording_start_time,
+        recording_start=(
+            recording_start_time.isoformat()
+            if recording_start_time is not None else None
+        ),
     )
 
+    # Keep the original cleaned GPS track in gps_points as well as the
+    # matched coordinates in detections.
+    gps_timestamps = None
+    if gps_points:
+        gps_points = sorted(gps_points, key=lambda point: point.timestamp)
+        gps_timestamps = [point.timestamp for point in gps_points]
+
+    os.makedirs(out_dir, exist_ok=True)
     frames_dir = os.path.join(out_dir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
 
     writer = None
-
     if save_video:
         writer = cv2.VideoWriter(
             os.path.join(out_dir, "annotated.mp4"),
@@ -357,40 +200,30 @@ def process_video(
             (width, height),
         )
 
-    q = queue.Queue(maxsize=4)
+    frame_queue = queue.Queue(maxsize=4)
     stats = {"frames_read": 0}
-
     reader = threading.Thread(
         target=read_frames,
-        args=(video_path, interval, q, batch_size, stats),
+        args=(video_path, interval, frame_queue, batch_size, stats),
         daemon=True,
     )
     reader.start()
 
     all_rows = []
     processed = 0
-
-    gps_matched_detections = 0
-    gps_unmatched_detections = 0
-
-    t_wait = 0.0
-    t_infer = 0.0
-    t_images = 0.0
-    t_db = 0.0
-
+    gps_status_counts = Counter()
+    t_wait = t_infer = t_images = t_db = 0.0
     start = time.perf_counter()
 
     try:
         while True:
             t = time.perf_counter()
-            batch = q.get()
+            batch = frame_queue.get()
             t_wait += time.perf_counter() - t
-
             if batch is None:
                 break
 
             t = time.perf_counter()
-
             results = model.predict(
                 [frame for _, frame in batch],
                 imgsz=imgsz,
@@ -399,175 +232,137 @@ def process_video(
                 verbose=False,
                 **predict_kwargs,
             )
-
             t_infer += time.perf_counter() - t
             processed += len(batch)
 
             db_rows = []
+            for (frame_index, _frame), result in zip(batch, results):
+                video_time_sec = frame_index / fps
+                latitude = longitude = None
+                gps_status = "no_data"
 
-            for (idx, frame), res in zip(batch, results):
-                boxes = res.boxes
-
-                if boxes is None or len(boxes) == 0:
-                    continue
-
-                h, w = res.orig_shape
-
-                t = time.perf_counter()
-
-                annotated = res.plot()
-
-                img_file = os.path.join(
-                    frames_dir,
-                    f"frame_{idx:06d}.jpg",
-                )
-
-                cv2.imwrite(
-                    img_file,
-                    annotated,
-                    [cv2.IMWRITE_JPEG_QUALITY, JPG_QUALITY],
-                )
-
-                if writer is not None:
-                    writer.write(annotated)
-
-                t_images += time.perf_counter() - t
-
-                rel_path = os.path.relpath(
-                    img_file,
-                    PROJECT_ROOT,
-                ).replace("\\", "/")
-
-                frame_video_time = idx / fps
-
-                latitude = None
-                longitude = None
-
-                if gps_enabled:
-                    frame_time = (
-                        recording_start_time
-                        + timedelta(
-                            seconds=(
-                                frame_video_time
-                                + time_offset_seconds
-                            )
-                        )
+                if gps_points and recording_start_time is not None:
+                    frame_datetime = (
+                        recording_start_time.astimezone(timezone.utc)
+                        + timedelta(seconds=video_time_sec)
                     )
-
-                    location = match_frame_gps(
+                    location, gps_status = interpolate_gps_with_status(
                         gps_points,
-                        frame_time,
-                        max_gps_gap_seconds,
-                        gps_edge_tolerance_seconds,
+                        frame_datetime,
+                        max_gap_seconds=max_gps_gap_seconds,
+                        edge_tolerance_seconds=gps_edge_tolerance_seconds,
+                        timestamps=gps_timestamps,
                     )
-
                     if location is not None:
                         latitude = location["latitude"]
                         longitude = location["longitude"]
 
+                gps_status_counts[gps_status] += 1
+
+                boxes = result.boxes
+                if boxes is None or len(boxes) == 0:
+                    continue
+
+                frame_height, frame_width = result.orig_shape
+                t = time.perf_counter()
+                annotated = result.plot()
+                image_path = os.path.join(
+                    frames_dir, f"frame_{frame_index:06d}.jpg"
+                )
+                cv2.imwrite(
+                    image_path,
+                    annotated,
+                    [cv2.IMWRITE_JPEG_QUALITY, JPG_QUALITY],
+                )
+                if writer is not None:
+                    writer.write(annotated)
+                t_images += time.perf_counter() - t
+
+                relative_image_path = os.path.relpath(
+                    image_path, PROJECT_ROOT
+                ).replace("\\", "/")
+
                 for (x1, y1, x2, y2), confidence in zip(
-                    boxes.xyxy.tolist(),
-                    boxes.conf.tolist(),
+                    boxes.xyxy.tolist(), boxes.conf.tolist()
                 ):
                     if x2 <= x1 or y2 <= y1:
                         continue
 
-                    ratio = (
+                    area_ratio = (
                         (x2 - x1) * (y2 - y1)
-                    ) / (w * h)
-
-                    row = (
+                        / (frame_width * frame_height)
+                    )
+                    db_rows.append((
                         video_id,
-                        idx,
-                        round(frame_video_time, 3),
+                        frame_index,
+                        round(video_time_sec, 3),
                         round(x1, 1),
                         round(y1, 1),
                         round(x2, 1),
                         round(y2, 1),
-                        round(ratio, 5),
+                        round(area_ratio, 5),
                         round(float(confidence), 4),
-                        rel_path,
+                        relative_image_path,
                         latitude,
                         longitude,
-                    )
+                    ))
 
-                    db_rows.append(row)
-
-                    if latitude is not None and longitude is not None:
-                        gps_matched_detections += 1
-                    else:
-                        gps_unmatched_detections += 1
-
-                    csv_row = (
-                        row[0],
-                        video_name,
-                    ) + row[1:]
-
-                    all_rows.append(dict(zip(FIELDS, csv_row)))
+                    all_rows.append({
+                        "video_id": video_id,
+                        "video_name": video_name,
+                        "frame_number": frame_index,
+                        "video_time_sec": round(video_time_sec, 3),
+                        "x_min": round(x1, 1),
+                        "y_min": round(y1, 1),
+                        "x_max": round(x2, 1),
+                        "y_max": round(y2, 1),
+                        "bbox_area_ratio": round(area_ratio, 5),
+                        "confidence": round(float(confidence), 4),
+                        "frame_image_path": relative_image_path,
+                        "latitude": latitude,
+                        "longitude": longitude,
+                        "gps_status": gps_status,
+                    })
 
             t = time.perf_counter()
-
-            if db_rows:
-                db.insert_detections(db_rows)
-
+            db.insert_detections(db_rows)
             t_db += time.perf_counter() - t
-
     finally:
         if writer is not None:
             writer.release()
+        reader.join(timeout=5)
 
-        reader.join()
+    if stats.get("reader_error"):
+        raise RuntimeError(f"Video frame reader failed: {stats['reader_error']}")
 
     elapsed = time.perf_counter() - start
-
     if duration <= 0:
         duration = stats["frames_read"] / fps
-
-    gps_points_saved = 0
-
-    if gps_enabled:
-        gps_points_saved = save_gps_points(
-            db,
-            video_id,
-            gps_points,
-            recording_start_time,
-            duration,
-        )
-
-    # --------------------------------------------------
-    # 5. Export detections
-    # --------------------------------------------------
-
-    csv_path = os.path.join(out_dir, "detections.csv")
-
-    with open(
-        csv_path,
-        "w",
-        newline="",
-        encoding="utf-8",
-    ) as f:
-        wr = csv.DictWriter(f, fieldnames=FIELDS)
-        wr.writeheader()
-        wr.writerows(all_rows)
-
-    jsonl_path = os.path.join(out_dir, "detections.jsonl")
-
-    with open(jsonl_path, "w", encoding="utf-8") as f:
-        for row in all_rows:
-            f.write(json.dumps(row) + "\n")
-
-    # --------------------------------------------------
-    # 6. Summary
-    # --------------------------------------------------
-
-    per_min = elapsed / duration * 60 if duration else None
-
-    gps_match_rate = (
-        gps_matched_detections / len(all_rows) * 100
-        if all_rows
-        else 0.0
+    
+    gps_points_saved = save_gps_points(
+        db,
+        video_id,
+        gps_points,
+        recording_start_time,
+        duration,
     )
 
+    csv_path = os.path.join(out_dir, "detections.csv")
+    with open(csv_path, "w", newline="", encoding="utf-8") as file:
+        writer_csv = csv.DictWriter(file, fieldnames=FIELDS)
+        writer_csv.writeheader()
+        writer_csv.writerows(all_rows)
+
+    jsonl_path = os.path.join(out_dir, "detections.jsonl")
+    with open(jsonl_path, "w", encoding="utf-8") as file:
+        for row in all_rows:
+            file.write(json.dumps(row) + "\n")
+
+    per_minute = elapsed / duration * 60 if duration else None
+    matched_detections = sum(
+        1 for row in all_rows
+        if row["latitude"] is not None and row["longitude"] is not None
+    )
     summary = {
         "video": video_name,
         "video_id": video_id,
@@ -580,130 +375,135 @@ def process_video(
         "frames_in_video": stats["frames_read"],
         "frames_processed": processed,
         "detections_saved": len(all_rows),
-        "gps_enabled": gps_enabled,
         "gps_points_saved": gps_points_saved,
-        "gps_matched_detections": gps_matched_detections,
-        "gps_unmatched_detections": gps_unmatched_detections,
-        "gps_match_rate_percent": round(gps_match_rate, 2),
+        "gps_matched_detections": matched_detections,
+        "gps_unmatched_detections": len(all_rows) - matched_detections,
+        "gps_frame_status_counts": dict(gps_status_counts),
         "time_total_sec": round(elapsed, 2),
         "time_waiting_for_frames_sec": round(t_wait, 2),
         "time_inference_sec": round(t_infer, 2),
         "time_saving_images_sec": round(t_images, 2),
         "time_database_sec": round(t_db, 2),
         "seconds_per_video_minute": (
-            round(per_min, 1) if per_min is not None else None
+            round(per_minute, 1) if per_minute is not None else None
         ),
         "meets_FR006_(<=120s_per_video_minute)": bool(
-            per_min is not None and per_min <= 120
+            per_minute is not None and per_minute <= 120
         ),
     }
 
     with open(
-        os.path.join(out_dir, "summary.json"),
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(summary, f, indent=2)
+        os.path.join(out_dir, "summary.json"), "w", encoding="utf-8"
+    ) as file:
+        json.dump(summary, file, indent=2)
 
     return summary
 
 
 # --------------------------------------------------
-# 7. Command-line entry point
+# 4. Command-line entry point
 # --------------------------------------------------
-
 def main():
-    ap = argparse.ArgumentParser(
-        description="Detect potholes in a video and synchronize GPS."
+    parser = argparse.ArgumentParser(
+        description="Detect potholes in a video and optionally match GPS coordinates."
     )
-
-    ap.add_argument("--video", default=VIDEO_PATH)
-    ap.add_argument(
-        "--gps",
-        required=True,
-        help="Path to the GPS Excel file (.xlsx)",
+    parser.add_argument("--video", default=VIDEO_PATH)
+    parser.add_argument("--weights", default=MODEL_PATH)
+    parser.add_argument("--gps", default=None, help="GPS file (.gpx, .nmea, .log, .txt)")
+    parser.add_argument(
+        "--recording-start",
+        default=None,
+        help='Video start timestamp, e.g. "2026-12-10T14:30:00+05:30"',
     )
-    ap.add_argument("--weights", default=MODEL_PATH)
-    ap.add_argument("--interval", type=int, default=FRAME_INTERVAL)
-    ap.add_argument("--conf", type=float, default=CONFIDENCE_THRESHOLD)
-    ap.add_argument("--batch", type=int, default=BATCH_SIZE)
-    ap.add_argument("--imgsz", type=int, default=IMAGE_SIZE)
-    ap.add_argument("--device", default=None)
-    ap.add_argument("--half", action="store_true")
-    ap.add_argument("--save-video", action="store_true")
+    parser.add_argument("--max-gps-gap", type=float, default=5.0)
+    parser.add_argument("--gps-edge-tolerance", type=float, default=1.0)
+    parser.add_argument("--interval", type=int, default=FRAME_INTERVAL)
+    parser.add_argument("--conf", type=float, default=CONFIDENCE_THRESHOLD)
+    parser.add_argument("--batch", type=int, default=BATCH_SIZE)
+    parser.add_argument("--imgsz", type=int, default=IMAGE_SIZE)
+    parser.add_argument("--device", default=None, help="for example 0 for GPU, or cpu")
+    parser.add_argument("--half", action="store_true", help="16-bit inference (GPU only)")
+    parser.add_argument("--save-video", action="store_true")
+    args = parser.parse_args()
 
-    a = ap.parse_args()
+    if args.interval <= 0 or args.batch <= 0:
+        parser.error("--interval and --batch must be greater than zero")
+    if args.max_gps_gap <= 0 or args.gps_edge_tolerance < 0:
+        parser.error("--max-gps-gap must be positive and --gps-edge-tolerance non-negative")
+    if bool(args.gps) != bool(args.recording_start):
+        parser.error("provide both --gps and --recording-start, or neither")
 
-    if not os.path.exists(a.weights):
-        print("Error: model not found:", a.weights)
-        return
+    recording_start_time = None
+    gps_points = None
+    if args.gps:
+        try:
+            recording_start_time = datetime.fromisoformat(args.recording_start)
+        except ValueError as exc:
+            parser.error(f"invalid --recording-start timestamp: {exc}")
+        if recording_start_time.tzinfo is None:
+            parser.error("--recording-start must include a timezone offset")
 
-    if not os.path.exists(a.video):
-        print("Error: video not found:", a.video)
-        return
+        if not os.path.isfile(args.gps):
+            parser.error(f"GPS file not found: {args.gps}")
 
-    if not os.path.exists(a.gps):
-        print("Error: GPS file not found:", a.gps)
-        return
-
-    try:
-        gps_points = parse_excel_gps(a.gps)
-
+        print("Loading GPS data...")
+        try:
+            from gps.gps_parser import parse_gps_file
+        except ImportError as exc:
+            parser.error(
+                "GPS parsing dependencies are missing. Install them with: "
+                "pip install gpxpy pynmea2"
+            )
+        raw_gps_points = parse_gps_file(args.gps)
+        gps_points, cleaning_report = clean_gps_points(raw_gps_points)
         if not gps_points:
-            print("Error: No valid GPS records found.")
-            return
+            parser.error("GPS file contains no usable timestamped coordinates")
+        print(
+            f"GPS points loaded: {len(gps_points)} "
+            f"(dropped during cleaning: {cleaning_report.dropped_total})"
+        )
 
-        # Video and GPS are recorded simultaneously.
-        # The first GPS timestamp is used as the recording start.
-        recording_start_time = gps_points[0].timestamp
-
-    except (ValueError, FileNotFoundError) as exc:
-        print("GPS parsing error:", exc)
-        return
+    if not os.path.isfile(args.weights):
+        parser.error(f"model not found: {args.weights}")
+    if not os.path.isfile(args.video):
+        parser.error(f"video not found: {args.video}")
 
     from ultralytics import YOLO
 
     print("Loading YOLO model...")
-    model = YOLO(a.weights)
+    model = YOLO(args.weights)
+    predict_kwargs = {}
+    if args.device is not None:
+        predict_kwargs["device"] = args.device
+    if args.half:
+        predict_kwargs["half"] = True
 
-    kwargs = {}
-
-    if a.device is not None:
-        kwargs["device"] = a.device
-
-    if a.half:
-        kwargs["half"] = True
-
-    out_dir = os.path.join(
-        OUTPUT_ROOT,
-        os.path.splitext(os.path.basename(a.video))[0],
+    output_dir = os.path.join(
+        OUTPUT_ROOT, os.path.splitext(os.path.basename(args.video))[0]
     )
-
     summary = process_video(
-        video_path=a.video,
-        model=model,
-        db=DatabaseManager(),
-        out_dir=out_dir,
-        interval=a.interval,
-        conf=a.conf,
-        batch_size=a.batch,
-        imgsz=a.imgsz,
-        save_video=a.save_video,
-        predict_kwargs=kwargs,
+        args.video,
+        model,
+        DatabaseManager(),
+        output_dir,
+        interval=args.interval,
+        conf=args.conf,
+        batch_size=args.batch,
+        imgsz=args.imgsz,
+        save_video=args.save_video,
+        predict_kwargs=predict_kwargs,
         gps_points=gps_points,
         recording_start_time=recording_start_time,
-        max_gps_gap_seconds=15,
-        gps_edge_tolerance_seconds=0,
+        max_gps_gap_seconds=args.max_gps_gap,
+        gps_edge_tolerance_seconds=args.gps_edge_tolerance,
     )
 
     print("\n------------------------------------")
     print("VIDEO PROCESSING COMPLETED")
     print("------------------------------------")
-
     for key, value in summary.items():
         print(f"{key}: {value}")
-
-    print("\nOutputs saved in:", out_dir)
+    print("\nOutputs saved in:", output_dir)
     print("Database:", os.path.join(DATABASE_DIR, "potholes.db"))
 
 
