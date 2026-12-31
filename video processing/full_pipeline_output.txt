@@ -1,0 +1,54 @@
+==========================================================================
+FULL PIPELINE TEST (synthetic GPS, copy of potholes.db)
+==========================================================================
+
+Video 1 (sample_video.mp4, 15.0 s)
+PASS  video 1: segments were built (4 segments)
+PASS  video 1: every detection is linked to a segment (3206/3206)
+PASS  video 1: every segment is scored 
+PASS  video 1: each unique pothole is in exactly one segment (136/136)
+PASS  video 1: all scores are within 0-100 
+PASS  video 1: no segment saved without a score 
+PASS  video 1: running again gives the same segment count 
+PASS  video 1: running again gives the same scores 
+
+Video 3 (sample_video2.mp4, 5.0 s)
+PASS  video 3: segments were built (2 segments)
+PASS  video 3: every detection is linked to a segment (198/198)
+PASS  video 3: every segment is scored 
+PASS  video 3: each unique pothole is in exactly one segment (12/12)
+PASS  video 3: all scores are within 0-100 
+PASS  video 3: no segment saved without a score 
+PASS  video 3: running again gives the same segment count 
+PASS  video 3: running again gives the same scores 
+
+Video 4 (sample_video3.mp4, 22.8 s)
+PASS  video 4: segments were built (6 segments)
+PASS  video 4: every detection is linked to a segment (988/988)
+PASS  video 4: every segment is scored 
+PASS  video 4: each unique pothole is in exactly one segment (94/94)
+PASS  video 4: all scores are within 0-100 
+PASS  video 4: no segment saved without a score 
+PASS  video 4: running again gives the same segment count 
+PASS  video 4: running again gives the same scores 
+
+==========================================================================
+SEGMENT SCORES
+==========================================================================
+Video  Segment   Potholes   Count    Size   Score  Condition
+1      0               24   49.34   58.09   53.72  Moderate
+1      1               35   65.42   21.47   43.44  Moderate
+1      2               14   28.96   27.14   28.05  Good
+1      3               14   35.95   72.12   54.03  Moderate
+3      0                5    9.18   100.0   54.59  Moderate
+3      1                3   11.69   42.21   26.95  Good
+4      0               23   53.69   100.0   76.85  Poor
+4      1               10   18.59   100.0   59.29  Moderate
+4      2               19   37.71   100.0   68.85  Poor
+4      3               14   28.62   100.0   64.31  Poor
+4      4               13    26.8   100.0    63.4  Poor
+4      5                6   17.55   100.0   58.77  Moderate
+
+==========================================================================
+RESULT: 24 passed, 0 failed
+==========================================================================
